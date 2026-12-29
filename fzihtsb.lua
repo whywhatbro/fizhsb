@@ -20,8 +20,10 @@ local integral = 0
 local manualOverrideUntil = 0
 
 local MAX_ADORNE_DIST = 28
-local KP, KD, KI = 1.35, 0.32, 0.08
-local DEADZONE = 0.035
+-- Tinh chỉnh để Hook nằm đúng giữa Fish (ít vọt qua đầu cá)
+local KP, KD, KI = 1.05, 0.42, 0.03
+local DEADZONE = 0.015
+local targetBias = -0.012 -- lệch tâm mục tiêu (Scale Y), chỉnh bằng nút - / +
 
 local function restoreTouchUi()
 	local touchGui = playerGui:FindFirstChild("TouchGui")
@@ -38,7 +40,6 @@ local function sendMouseHold(state)
 	pcall(function()
 		local cam = workspace.CurrentCamera
 		local vp = cam and cam.ViewportSize or Vector2.new(640, 360)
-		-- Góc dưới-phải tránh đè trực tiếp lên tâm minigame
 		local x, y = math.floor(vp.X * 0.82), math.floor(vp.Y * 0.72)
 		VIM:SendMouseButtonEvent(x, y, 0, state, game, 0)
 	end)
@@ -113,7 +114,12 @@ local function findFishingGui()
 	return best, bestDist
 end
 
--- Tạm nhả chuột 1.2s nếu người chơi chạm tay vào vùng ngoài panel (để xoay cam / bấm nút)
+local function getCenterScaleY(guiObj)
+	local s = guiObj.Size.Y.Scale
+	local ap = guiObj.AnchorPoint.Y
+	return guiObj.Position.Y.Scale + (0.5 - ap) * s
+end
+
 UserInputService.TouchStarted:Connect(function(input, processed)
 	if enabled and not processed then
 		manualOverrideUntil = os.clock() + 1.2
@@ -131,7 +137,7 @@ sg.DisplayOrder = 10006
 sg.Parent = playerGui
 
 local panel = Instance.new("Frame")
-panel.Size = UDim2.new(0, 340, 0, 92)
+panel.Size = UDim2.new(0, 386, 0, 96)
 panel.Position = UDim2.new(0, 14, 0, 96)
 panel.BackgroundColor3 = Color3.fromRGB(18, 22, 30)
 panel.BorderSizePixel = 0
@@ -162,13 +168,15 @@ local function makeBtn(txt, x, w, col)
 	return b
 end
 
-local lockBtn   = makeBtn("Khóa:OFF", 8,   66, Color3.fromRGB(55, 65, 86))
-local revBtn    = makeBtn("Đảo:OFF",  78,  62, Color3.fromRGB(55, 65, 86))
-local toggleBtn = makeBtn("OFF",      144, 68, Color3.fromRGB(65, 74, 94))
-local closeBtn  = makeBtn("X",        300, 32, Color3.fromRGB(190, 58, 68))
+local lockBtn   = makeBtn("Khóa:OFF", 8,   64, Color3.fromRGB(55, 65, 86))
+local revBtn    = makeBtn("Đảo:OFF",  76,  60, Color3.fromRGB(55, 65, 86))
+local minusBtn  = makeBtn("-Tâm",     140, 44, Color3.fromRGB(70, 82, 104))
+local plusBtn   = makeBtn("+Tâm",     188, 44, Color3.fromRGB(70, 82, 104))
+local toggleBtn = makeBtn("OFF",      236, 62, Color3.fromRGB(65, 74, 94))
+local closeBtn  = makeBtn("X",        346, 32, Color3.fromRGB(190, 58, 68))
 
 local statusLbl = Instance.new("TextLabel")
-statusLbl.Size = UDim2.new(1, -16, 0, 48)
+statusLbl.Size = UDim2.new(1, -16, 0, 52)
 statusLbl.Position = UDim2.new(0, 8, 0, 38)
 statusLbl.BackgroundColor3 = Color3.fromRGB(12, 15, 22)
 statusLbl.TextColor3 = Color3.fromRGB(195, 215, 242)
@@ -176,7 +184,7 @@ statusLbl.Font = Enum.Font.Code
 statusLbl.TextSize = 11
 statusLbl.TextWrapped = true
 statusLbl.TextXAlignment = Enum.TextXAlignment.Left
-statusLbl.Text = VIM and "MouseSim sẵn sàng (chạm màn hình = nhả 1.2s)" or "Thiếu VIM"
+statusLbl.Text = VIM and "Căn tâm giữa cá sẵn sàng" or "Thiếu VIM"
 statusLbl.Parent = panel
 Instance.new("UICorner", statusLbl).CornerRadius = UDim.new(0, 7)
 
@@ -215,6 +223,16 @@ revBtn.MouseButton1Click:Connect(function()
 	reverseAxis = not reverseAxis
 	revBtn.Text = reverseAxis and "Đảo:ON" or "Đảo:OFF"
 	revBtn.BackgroundColor3 = reverseAxis and Color3.fromRGB(185, 115, 35) or Color3.fromRGB(55, 65, 86)
+end)
+
+minusBtn.MouseButton1Click:Connect(function()
+	targetBias = math.clamp(targetBias - 0.01, -0.15, 0.15)
+	integral = 0
+end)
+
+plusBtn.MouseButton1Click:Connect(function()
+	targetBias = math.clamp(targetBias + 0.01, -0.15, 0.15)
+	integral = 0
 end)
 
 toggleBtn.MouseButton1Click:Connect(function()
@@ -260,19 +278,28 @@ env._FishMouseConn = RunService.Heartbeat:Connect(function()
 		and gui.Root.Progress:FindFirstChild("Frame")
 		and gui.Root.Progress.Frame:FindFirstChild("Fill")
 
-	local errY = reverseAxis and (fish.Position.Y.Scale - hook.Position.Y.Scale) or (hook.Position.Y.Scale - fish.Position.Y.Scale)
+	local fishCenter = getCenterScaleY(fish) + targetBias
+	local hookCenter = getCenterScaleY(hook)
+	local errY = reverseAxis and (fishCenter - hookCenter) or (hookCenter - fishCenter)
+
 	local deriv = (errY - lastError) / dt
-	integral = math.clamp(integral + errY * dt, -0.5, 0.5)
+	integral = math.clamp(integral + errY * dt, -0.35, 0.35)
 	lastError = errY
 
 	local ctrl = KP * errY + KD * deriv + KI * integral
-	local wantHold = (math.abs(errY) <= DEADZONE) and (ctrl > 0.02) or (ctrl > 0)
+	local wantHold
+	if math.abs(errY) <= DEADZONE then
+		-- Gần tâm: giữ nhịp cân bằng nhẹ để Hook nằm giữa Fish
+		wantHold = (ctrl > 0.005) and (math.abs(deriv) < 0.8)
+	else
+		wantHold = ctrl > 0
+	end
 	sendMouseHold(wantHold)
 
 	statusLbl.Text = string.format(
-		"d=%.1fm Fish=%.2f Hook=%.2f | %s | Fill=%.0f%%",
-		dist, fish.Position.Y.Scale, hook.Position.Y.Scale,
-		holding and "MOUSE_HOLD" or "MOUSE_REL",
+		"d=%.1fm Tâm=%+.2f err=%+.2f | %s | Fill=%.0f%%",
+		dist, targetBias, errY,
+		holding and "HOLD" or "REL",
 		fill and math.max(0, fill.Size.Y.Scale * 100) or 0
 	)
 end)
