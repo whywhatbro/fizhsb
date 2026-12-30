@@ -15,8 +15,9 @@ local mouseUpFn   = (type(mouse1release) == "function") and mouse1release or nil
 
 local enabled = false
 local reverseAxis = false
+local silentWait = true -- ON: không bắn chuột ảo khi chờ cá cắn
+local minimized = false
 local holding = false
-local idleReleased = true -- Đảm bảo khi chờ cá cắn chỉ nhả 1 lần, không spam VIM
 local lockedSg = nil
 local lastError = 0
 local lastTime = os.clock()
@@ -69,15 +70,12 @@ local function sendMouseHold(state, force)
 	end
 
 	if not state then
-		idleReleased = true
 		restoreTouchUi()
-	else
-		idleReleased = false
 	end
 end
 
-local function releaseOnceIfNeeded()
-	if holding or not idleReleased then
+local function forceReleaseOnce()
+	if holding then
 		sendMouseHold(false, true)
 	end
 end
@@ -210,8 +208,8 @@ end
 
 UserInputService.TouchStarted:Connect(function(_, processed)
 	if enabled and not processed then
-		manualOverrideUntil = os.clock() + 1.2
-		releaseOnceIfNeeded()
+		manualOverrideUntil = os.clock() + 1.5
+		forceReleaseOnce()
 	end
 end)
 
@@ -224,8 +222,23 @@ sg.ResetOnSpawn = false
 sg.DisplayOrder = 10006
 sg.Parent = playerGui
 
+-- Nút mini nổi khi thu gọn menu
+local miniBtn = Instance.new("TextButton")
+miniBtn.Size = UDim2.new(0, 88, 0, 34)
+miniBtn.Position = UDim2.new(0, 14, 0, 96)
+miniBtn.Text = "Câu:OFF"
+miniBtn.TextSize = 11
+miniBtn.Font = Enum.Font.GothamBold
+miniBtn.TextColor3 = Color3.new(1, 1, 1)
+miniBtn.BackgroundColor3 = Color3.fromRGB(28, 35, 48)
+miniBtn.BorderSizePixel = 0
+miniBtn.Visible = false
+miniBtn.Active = true
+miniBtn.Parent = sg
+Instance.new("UICorner", miniBtn).CornerRadius = UDim.new(0, 8)
+
 local panel = Instance.new("Frame")
-panel.Size = UDim2.new(0, 386, 0, 96)
+panel.Size = UDim2.new(0, 434, 0, 96)
 panel.Position = UDim2.new(0, 14, 0, 96)
 panel.BackgroundColor3 = Color3.fromRGB(18, 22, 30)
 panel.BorderSizePixel = 0
@@ -256,12 +269,14 @@ local function makeBtn(txt, x, w, col)
 	return b
 end
 
-local lockBtn   = makeBtn("Khóa:OFF", 8,   64, Color3.fromRGB(55, 65, 86))
-local revBtn    = makeBtn("Đảo:OFF",  76,  60, Color3.fromRGB(55, 65, 86))
-local minusBtn  = makeBtn("-Tâm",     140, 44, Color3.fromRGB(70, 82, 104))
-local plusBtn   = makeBtn("+Tâm",     188, 44, Color3.fromRGB(70, 82, 104))
-local toggleBtn = makeBtn("OFF",      236, 62, Color3.fromRGB(65, 74, 94))
-local closeBtn  = makeBtn("X",        346, 32, Color3.fromRGB(190, 58, 68))
+local lockBtn   = makeBtn("Khóa:OFF", 6,   58, Color3.fromRGB(55, 65, 86))
+local revBtn    = makeBtn("Đảo:OFF",  68,  54, Color3.fromRGB(55, 65, 86))
+local waitBtn   = makeBtn("Chờ:IM",   126, 52, Color3.fromRGB(36, 120, 145))
+local minusBtn  = makeBtn("-Tâm",     182, 40, Color3.fromRGB(70, 82, 104))
+local plusBtn   = makeBtn("+Tâm",     226, 40, Color3.fromRGB(70, 82, 104))
+local toggleBtn = makeBtn("OFF",      270, 56, Color3.fromRGB(65, 74, 94))
+local hideBtn   = makeBtn("Ẩn",       330, 56, Color3.fromRGB(90, 80, 130))
+local closeBtn  = makeBtn("X",        390, 36, Color3.fromRGB(190, 58, 68))
 
 local statusLbl = Instance.new("TextLabel")
 statusLbl.Size = UDim2.new(1, -16, 0, 52)
@@ -272,50 +287,80 @@ statusLbl.Font = Enum.Font.Code
 statusLbl.TextSize = 11
 statusLbl.TextWrapped = true
 statusLbl.TextXAlignment = Enum.TextXAlignment.Left
-statusLbl.Text = (VIM or mouseDownFn) and "Sẵn sàng (nhả sạch khi chờ cá cắn)" or "Thiếu VIM & mouse1press"
+statusLbl.Text = (VIM or mouseDownFn) and "Sẵn sàng (Chờ:IM đang bật)" or "Thiếu VIM & mouse1press"
 statusLbl.Parent = panel
 Instance.new("UICorner", statusLbl).CornerRadius = UDim.new(0, 7)
 
--- Kéo thả
-local dragging, dragInput, dragStart, startPos = false, nil, Vector2.zero, UDim2.new()
-top.InputBegan:Connect(function(input)
-	if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
-		dragging, dragInput = true, input
-		dragStart, startPos = Vector2.new(input.Position.X, input.Position.Y), panel.Position
-	end
-end)
-UserInputService.InputChanged:Connect(function(input)
-	if dragging and input == dragInput then
-		local d = Vector2.new(input.Position.X, input.Position.Y) - dragStart
-		panel.Position = UDim2.new(0, math.max(0, startPos.X.Offset + d.X), 0, math.max(0, startPos.Y.Offset + d.Y))
-	end
-end)
-UserInputService.InputEnded:Connect(function(input)
-	if input == dragInput then dragging = false end
-end)
+-- Kéo thả cho cả panel và miniBtn
+local function bindDrag(target, moveObj)
+	local dragging, dragInput, dragStart, startPos = false, nil, Vector2.zero, UDim2.new()
+	target.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging, dragInput = true, input
+			dragStart, startPos = Vector2.new(input.Position.X, input.Position.Y), moveObj.Position
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and input == dragInput then
+			local d = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+			moveObj.Position = UDim2.new(0, math.max(0, startPos.X.Offset + d.X), 0, math.max(0, startPos.Y.Offset + d.Y))
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input == dragInput then dragging = false end
+	end)
+end
+bindDrag(top, panel)
+bindDrag(miniBtn, miniBtn)
 
-local function syncLockBtn()
+local function syncUi()
 	if lockedSg then
 		lockBtn.Text, lockBtn.BackgroundColor3 = "Khóa:ON", Color3.fromRGB(45, 125, 210)
 	else
 		lockBtn.Text, lockBtn.BackgroundColor3 = "Khóa:OFF", Color3.fromRGB(55, 65, 86)
 	end
+
+	toggleBtn.Text = enabled and "ON" or "OFF"
+	toggleBtn.BackgroundColor3 = enabled and Color3.fromRGB(36, 155, 92) or Color3.fromRGB(65, 74, 94)
+
+	miniBtn.Text = enabled and "Câu:ON" or "Câu:OFF"
+	miniBtn.BackgroundColor3 = enabled and Color3.fromRGB(36, 155, 92) or Color3.fromRGB(28, 35, 48)
+
+	panel.Visible = not minimized
+	miniBtn.Visible = minimized
 end
+
+hideBtn.MouseButton1Click:Connect(function()
+	minimized = true
+	miniBtn.Position = panel.Position
+	syncUi()
+end)
+
+miniBtn.MouseButton1Click:Connect(function()
+	minimized = false
+	panel.Position = miniBtn.Position
+	syncUi()
+end)
 
 lockBtn.MouseButton1Click:Connect(function()
 	if lockedSg then
 		lockedSg = nil
-		syncLockBtn()
 	else
 		findFishingGui()
-		syncLockBtn()
 	end
+	syncUi()
 end)
 
 revBtn.MouseButton1Click:Connect(function()
 	reverseAxis = not reverseAxis
 	revBtn.Text = reverseAxis and "Đảo:ON" or "Đảo:OFF"
 	revBtn.BackgroundColor3 = reverseAxis and Color3.fromRGB(185, 115, 35) or Color3.fromRGB(55, 65, 86)
+end)
+
+waitBtn.MouseButton1Click:Connect(function()
+	silentWait = not silentWait
+	waitBtn.Text = silentWait and "Chờ:IM" or "Chờ:NHẢ"
+	waitBtn.BackgroundColor3 = silentWait and Color3.fromRGB(36, 120, 145) or Color3.fromRGB(95, 95, 110)
 end)
 
 minusBtn.MouseButton1Click:Connect(function()
@@ -330,15 +375,15 @@ end)
 
 toggleBtn.MouseButton1Click:Connect(function()
 	enabled = not enabled
-	toggleBtn.Text = enabled and "ON" or "OFF"
-	toggleBtn.BackgroundColor3 = enabled and Color3.fromRGB(36, 155, 92) or Color3.fromRGB(65, 74, 94)
 	integral, lastError = 0, 0
-	idleReleased = false -- Cho phép ép nhả sạch 1 lần khi vừa bật/tắt
 	if not enabled then
 		lockedSg = nil
-		syncLockBtn()
-		releaseOnceIfNeeded()
+		forceReleaseOnce()
+	else
+		-- Khi vừa bật ON, nhả tạm thời gian ngắn để không cản nhịp thả dây
+		manualOverrideUntil = os.clock() + 1.0
 	end
+	syncUi()
 end)
 
 local env = (type(getgenv) == "function" and getgenv()) or _G
@@ -347,8 +392,7 @@ if env._FishMouseConn then env._FishMouseConn:Disconnect() end
 closeBtn.MouseButton1Click:Connect(function()
 	enabled = false
 	lockedSg = nil
-	idleReleased = false
-	releaseOnceIfNeeded()
+	forceReleaseOnce()
 	if env._FishMouseConn then env._FishMouseConn:Disconnect() end
 	sg:Destroy()
 end)
@@ -360,17 +404,21 @@ env._FishMouseConn = RunService.Heartbeat:Connect(function()
 	if not enabled then return end
 
 	if now < manualOverrideUntil then
-		releaseOnceIfNeeded()
-		statusLbl.Text = string.format("Tạm nhả để xoay cam/bấm nút (%.1fs)", manualOverrideUntil - now)
+		if not silentWait then forceReleaseOnce() end
+		statusLbl.Text = string.format("Tạm dừng thả dây (%.1fs)", manualOverrideUntil - now)
 		return
 	end
 
 	local gui, dist = findFishingGui()
-	syncLockBtn()
+	syncUi()
 	if not gui then
 		integral, lastError = 0, 0
-		releaseOnceIfNeeded() -- Chỉ nhả 1 lần, không spam VIM khi chờ cá cắn
-		statusLbl.Text = "Đang chờ cá cắn (không can thiệp input)..."
+		if not silentWait then
+			forceReleaseOnce()
+		else
+			holding = false
+		end
+		statusLbl.Text = silentWait and "Chờ cá cắn (im lặng)..." or "Chờ cá cắn (nhả)..."
 		return
 	end
 
