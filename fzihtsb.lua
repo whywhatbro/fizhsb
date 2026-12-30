@@ -19,6 +19,8 @@ local silentWait = true -- ON: không bắn chuột ảo khi chờ cá cắn
 local minimized = false
 local holding = false
 local lockedSg = nil
+local hadActiveGui = false
+local postGameUntil = 0
 local lastError = 0
 local lastTime = os.clock()
 local integral = 0
@@ -26,7 +28,8 @@ local manualOverrideUntil = 0
 local lastHoldChange = 0
 
 local MAX_ADORNE_DIST = 14
-local MIN_HOLD_INTERVAL = 0.035
+local MIN_HOLD_INTERVAL = 0.04
+local POST_GAME_COOLDOWN = 0.65
 local KP, KD, KI = 1.05, 0.42, 0.03
 local DEADZONE = 0.015
 local targetBias = -0.012
@@ -78,6 +81,16 @@ local function forceReleaseOnce()
 	if holding then
 		sendMouseHold(false, true)
 	end
+end
+
+local function resetSessionState(releaseMouse)
+	lockedSg = nil
+	hadActiveGui = false
+	integral, lastError = 0, 0
+	if releaseMouse then
+		forceReleaseOnce()
+	end
+	holding = false
 end
 
 local function getCharRootPos()
@@ -206,12 +219,33 @@ local function getCenterScaleY(guiObj)
 	return guiObj.Position.Y.Scale + (0.5 - ap) * s
 end
 
+-- Đồng bộ lại trạng thái nhả khi input thật kết thúc để tránh lệch pha
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		holding = false
+	end
+end)
+
 UserInputService.TouchStarted:Connect(function(_, processed)
 	if enabled and not processed then
 		manualOverrideUntil = os.clock() + 1.5
 		forceReleaseOnce()
 	end
 end)
+
+local function hookCharacter(char)
+	resetSessionState(true)
+	if not char then return end
+	char.ChildAdded:Connect(function(child)
+		if child:IsA("Tool") then
+			resetSessionState(false)
+			manualOverrideUntil = os.clock() + 1.0
+		end
+	end)
+end
+
+player.CharacterAdded:Connect(hookCharacter)
+if player.Character then hookCharacter(player.Character) end
 
 local old = playerGui:FindFirstChild("FishMouseSimGUI")
 if old then old:Destroy() end
@@ -222,7 +256,6 @@ sg.ResetOnSpawn = false
 sg.DisplayOrder = 10006
 sg.Parent = playerGui
 
--- Nút mini nổi khi thu gọn menu
 local miniBtn = Instance.new("TextButton")
 miniBtn.Size = UDim2.new(0, 88, 0, 34)
 miniBtn.Position = UDim2.new(0, 14, 0, 96)
@@ -287,11 +320,10 @@ statusLbl.Font = Enum.Font.Code
 statusLbl.TextSize = 11
 statusLbl.TextWrapped = true
 statusLbl.TextXAlignment = Enum.TextXAlignment.Left
-statusLbl.Text = (VIM or mouseDownFn) and "Sẵn sàng (Chờ:IM đang bật)" or "Thiếu VIM & mouse1press"
+statusLbl.Text = (VIM or mouseDownFn) and "Sẵn sàng (sync + cooldown)" or "Thiếu VIM & mouse1press"
 statusLbl.Parent = panel
 Instance.new("UICorner", statusLbl).CornerRadius = UDim.new(0, 7)
 
--- Kéo thả cho cả panel và miniBtn
 local function bindDrag(target, moveObj)
 	local dragging, dragInput, dragStart, startPos = false, nil, Vector2.zero, UDim2.new()
 	target.InputBegan:Connect(function(input)
@@ -375,12 +407,10 @@ end)
 
 toggleBtn.MouseButton1Click:Connect(function()
 	enabled = not enabled
-	integral, lastError = 0, 0
 	if not enabled then
-		lockedSg = nil
-		forceReleaseOnce()
+		resetSessionState(true)
 	else
-		-- Khi vừa bật ON, nhả tạm thời gian ngắn để không cản nhịp thả dây
+		resetSessionState(false)
 		manualOverrideUntil = os.clock() + 1.0
 	end
 	syncUi()
@@ -391,8 +421,7 @@ if env._FishMouseConn then env._FishMouseConn:Disconnect() end
 
 closeBtn.MouseButton1Click:Connect(function()
 	enabled = false
-	lockedSg = nil
-	forceReleaseOnce()
+	resetSessionState(true)
 	if env._FishMouseConn then env._FishMouseConn:Disconnect() end
 	sg:Destroy()
 end)
@@ -411,8 +440,18 @@ env._FishMouseConn = RunService.Heartbeat:Connect(function()
 
 	local gui, dist = findFishingGui()
 	syncUi()
+
 	if not gui then
+		if hadActiveGui then
+			hadActiveGui = false
+			postGameUntil = now + POST_GAME_COOLDOWN
+			forceReleaseOnce()
+		end
 		integral, lastError = 0, 0
+		if now < postGameUntil then
+			statusLbl.Text = string.format("Nghỉ sau câu (%.1fs)...", postGameUntil - now)
+			return
+		end
 		if not silentWait then
 			forceReleaseOnce()
 		else
@@ -422,6 +461,7 @@ env._FishMouseConn = RunService.Heartbeat:Connect(function()
 		return
 	end
 
+	hadActiveGui = true
 	local track = gui.Root.Bar.Track
 	local fish, hook = track.Fish, track.Hook
 	local fill = gui.Root:FindFirstChild("Progress")
