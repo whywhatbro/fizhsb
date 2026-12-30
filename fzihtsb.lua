@@ -16,6 +16,7 @@ local mouseUpFn   = (type(mouse1release) == "function") and mouse1release or nil
 local enabled = false
 local reverseAxis = false
 local holding = false
+local idleReleased = true -- Đảm bảo khi chờ cá cắn chỉ nhả 1 lần, không spam VIM
 local lockedSg = nil
 local lastError = 0
 local lastTime = os.clock()
@@ -23,8 +24,8 @@ local integral = 0
 local manualOverrideUntil = 0
 local lastHoldChange = 0
 
-local MAX_ADORNE_DIST = 14 -- Siết chặt hơn để tránh bắt nhầm người đứng gần
-local MIN_HOLD_INTERVAL = 0.035 -- Chống spam nhả/giữ làm kẹt VIM
+local MAX_ADORNE_DIST = 14
+local MIN_HOLD_INTERVAL = 0.035
 local KP, KD, KI = 1.05, 0.42, 0.03
 local DEADZONE = 0.015
 local targetBias = -0.012
@@ -36,7 +37,6 @@ local function restoreTouchUi()
 	end
 end
 
--- Mô phỏng nhấn/nhả chuột trái (ưu tiên VIM, fallback mouse1press/release)
 local function sendMouseHold(state, force)
 	local now = os.clock()
 	if not force then
@@ -52,7 +52,6 @@ local function sendMouseHold(state, force)
 		usedVim = pcall(function()
 			local cam = workspace.CurrentCamera
 			local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
-			-- Điểm nhấn trung lập tránh đè góc nút Touch nếu có
 			local x = math.clamp(math.floor(vp.X * 0.55), 1, math.max(1, vp.X - 1))
 			local y = math.clamp(math.floor(vp.Y * 0.55), 1, math.max(1, vp.Y - 1))
 			VIM:SendMouseButtonEvent(x, y, 0, state, game, 0)
@@ -70,7 +69,16 @@ local function sendMouseHold(state, force)
 	end
 
 	if not state then
+		idleReleased = true
 		restoreTouchUi()
+	else
+		idleReleased = false
+	end
+end
+
+local function releaseOnceIfNeeded()
+	if holding or not idleReleased then
+		sendMouseHold(false, true)
 	end
 end
 
@@ -106,14 +114,9 @@ end
 local function isAdorneeMine(adornee)
 	if not adornee then return false end
 	local c = player.Character
-	if c and adornee:IsDescendantOf(c) then
-		return true
-	end
+	if c and adornee:IsDescendantOf(c) then return true end
 	local bp = player:FindFirstChild("Backpack")
-	if bp and adornee:IsDescendantOf(bp) then
-		return true
-	end
-	-- Nếu adornee là phao/mô hình có attribute gắn UserId của người khác
+	if bp and adornee:IsDescendantOf(bp) then return true end
 	local ownerAttr = adornee:GetAttribute("OwnerUserId") or adornee:GetAttribute("UserId") or adornee:GetAttribute("PlayerId")
 	if ownerAttr ~= nil and tonumber(ownerAttr) ~= player.UserId then
 		return false
@@ -133,7 +136,6 @@ end
 local function isMyFishingGui(sg)
 	if not (sg and sg.Parent and sg:IsA("SurfaceGui") and sg.Enabled) then return false end
 
-	-- 1. Kiểm tra attribute chủ sở hữu nếu game có gắn
 	for _, attr in ipairs({ "OwnerUserId", "UserId", "PlayerId", "OwnerId" }) do
 		local v = sg:GetAttribute(attr)
 		if v ~= nil and tonumber(v) ~= player.UserId then
@@ -141,24 +143,20 @@ local function isMyFishingGui(sg)
 		end
 	end
 
-	-- 2. Kiểm tra Adornee không thuộc nhân vật/đồ của người khác
 	local adornee = sg.Adornee
 	if isOwnedByOtherPlayer(adornee) then return false end
 
 	local cPos = getCharRootPos()
 	local aPos = getAdorneePos(adornee)
 
-	-- Nếu có vị trí adornee, bắt buộc nằm trong tầm gần của bạn
 	if cPos and aPos then
 		if (aPos - cPos).Magnitude > MAX_ADORNE_DIST then
 			return false
 		end
 	elseif not isAdorneeMine(adornee) then
-		-- Không xác định được vị trí gần thì loại để tránh bắt nhầm
 		return false
 	end
 
-	-- 3. Kiểm tra cấu trúc UI minigame
 	local root = sg:FindFirstChild("Root")
 	local bar = root and root:FindFirstChild("Bar")
 	local track = bar and bar:FindFirstChild("Track")
@@ -198,7 +196,6 @@ local function findFishingGui()
 		end
 	end
 
-	-- Tự khóa khi đã tìm thấy GUI hợp lệ để không nhảy sang GUI khác giữa chừng
 	if best then
 		lockedSg = best
 	end
@@ -214,7 +211,7 @@ end
 UserInputService.TouchStarted:Connect(function(_, processed)
 	if enabled and not processed then
 		manualOverrideUntil = os.clock() + 1.2
-		sendMouseHold(false, true)
+		releaseOnceIfNeeded()
 	end
 end)
 
@@ -275,7 +272,7 @@ statusLbl.Font = Enum.Font.Code
 statusLbl.TextSize = 11
 statusLbl.TextWrapped = true
 statusLbl.TextXAlignment = Enum.TextXAlignment.Left
-statusLbl.Text = (VIM or mouseDownFn) and "Sẵn sàng mô phỏng chuột (lọc chủ sở hữu)" or "Thiếu VIM & mouse1press"
+statusLbl.Text = (VIM or mouseDownFn) and "Sẵn sàng (nhả sạch khi chờ cá cắn)" or "Thiếu VIM & mouse1press"
 statusLbl.Parent = panel
 Instance.new("UICorner", statusLbl).CornerRadius = UDim.new(0, 7)
 
@@ -336,10 +333,11 @@ toggleBtn.MouseButton1Click:Connect(function()
 	toggleBtn.Text = enabled and "ON" or "OFF"
 	toggleBtn.BackgroundColor3 = enabled and Color3.fromRGB(36, 155, 92) or Color3.fromRGB(65, 74, 94)
 	integral, lastError = 0, 0
+	idleReleased = false -- Cho phép ép nhả sạch 1 lần khi vừa bật/tắt
 	if not enabled then
 		lockedSg = nil
 		syncLockBtn()
-		sendMouseHold(false, true)
+		releaseOnceIfNeeded()
 	end
 end)
 
@@ -349,7 +347,8 @@ if env._FishMouseConn then env._FishMouseConn:Disconnect() end
 closeBtn.MouseButton1Click:Connect(function()
 	enabled = false
 	lockedSg = nil
-	sendMouseHold(false, true)
+	idleReleased = false
+	releaseOnceIfNeeded()
 	if env._FishMouseConn then env._FishMouseConn:Disconnect() end
 	sg:Destroy()
 end)
@@ -361,7 +360,7 @@ env._FishMouseConn = RunService.Heartbeat:Connect(function()
 	if not enabled then return end
 
 	if now < manualOverrideUntil then
-		sendMouseHold(false, true)
+		releaseOnceIfNeeded()
 		statusLbl.Text = string.format("Tạm nhả để xoay cam/bấm nút (%.1fs)", manualOverrideUntil - now)
 		return
 	end
@@ -369,8 +368,9 @@ env._FishMouseConn = RunService.Heartbeat:Connect(function()
 	local gui, dist = findFishingGui()
 	syncLockBtn()
 	if not gui then
-		sendMouseHold(false, true)
-		statusLbl.Text = "Chờ FishingMinigame của bạn..."
+		integral, lastError = 0, 0
+		releaseOnceIfNeeded() -- Chỉ nhả 1 lần, không spam VIM khi chờ cá cắn
+		statusLbl.Text = "Đang chờ cá cắn (không can thiệp input)..."
 		return
 	end
 
